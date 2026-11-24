@@ -10,9 +10,19 @@ from rich.markup import escape
 
 CODIGO_RAM = "RAM_USO"
 INTERVALO_PADRAO = 120
+JANELA_AMOSTRAGEM_S = 1.0
+JANELA_CAPTURA_RECENTE_S = 60
 BYTES_POR_MB = 1024 * 1024
 TAMANHO_MAX_NOME = 100
 QUANTIDADE_EXIBIDA = 5
+LIMIAR_ALERTA_RAM = 60.0
+
+STATUS_ATIVOS = {
+    psutil.STATUS_RUNNING,
+    psutil.STATUS_SLEEPING,
+    psutil.STATUS_DISK_SLEEP,
+    psutil.STATUS_IDLE,
+}
 
 
 def inteiro_positivo_do_ambiente(nome, padrao=None):
@@ -47,7 +57,7 @@ def preparar_leitura_do_host():
 
     if os.path.isdir(proc_do_host):
         psutil.PROCFS_PATH = proc_do_host
-        print(f"[cyan]Processos e RAM serão lidos de {proc_do_host}.[/cyan]")
+        print(f"[cyan]Processos e recursos serão lidos de {proc_do_host}.[/cyan]")
 
 
 def buscar_configuracao_ram(cursor, maquina_id):
@@ -68,59 +78,172 @@ def buscar_configuracao_ram(cursor, maquina_id):
     return linha[0] if linha else None
 
 
-def coletar_processos():
-    """Agrupa os processos pelo nome (como o Gerenciador de Tarefas: Firefox (16))
-    e soma a memória RAM de cada grupo. Retorna [(nome, quantidade, memoria_mb)],
-    do maior para o menor consumo."""
-    grupos = defaultdict(lambda: [0, 0]) 
+def ler_bytes_disco_processo(processo):
+    try:
+        io = processo.io_counters()
+        return io.read_bytes + io.write_bytes
+    except (psutil.NoSuchProcess, psutil.AccessDenied, AttributeError):
+        return None
 
-    for processo in psutil.process_iter(["name", "memory_info"]):
-        nome = processo.info.get("name")
-        memoria = processo.info.get("memory_info")
 
-        if not nome or memoria is None or memoria.rss <= 0:
+def mapear_status(status_psutil):
+    if status_psutil in STATUS_ATIVOS:
+        return "Ativo"
+    return "Suspenso"
+
+
+def coletar_aplicativos():
+    """
+    Coleta métricas de CPU (%), Memória (MB), Disco (MB/s), Rede (Mbps) e Status
+    em duas passagens para calcular taxas instantâneas e agrupar por aplicativo.
+    """
+    nucleos_logicos = psutil.cpu_count(logical=True) or 1
+    snapshot_inicial = {}
+
+    for processo in psutil.process_iter(["pid", "name"]):
+        try:
+            nome = processo.info.get("name")
+            if not nome:
+                continue
+
+            processo.cpu_percent(interval=None)
+            bytes_disco = ler_bytes_disco_processo(processo)
+            snapshot_inicial[processo.pid] = (processo, bytes_disco)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
 
-        grupo = grupos[nome[:TAMANHO_MAX_NOME]]
-        grupo[0] += 1
-        grupo[1] += memoria.rss
+    inicio = time.monotonic()
+    time.sleep(JANELA_AMOSTRAGEM_S)
+    duracao = max(time.monotonic() - inicio, 0.1)
 
-    processos = [
-        (nome, quantidade, round(total_bytes / BYTES_POR_MB, 2))
-        for nome, (quantidade, total_bytes) in grupos.items()
+    grupos = defaultdict(lambda: [0, "Suspenso", 0.0, 0, 0.0, 0.0])
+
+    for pid, (processo, bytes_disco_inicial) in snapshot_inicial.items():
+        try:
+            with processo.oneshot():
+                nome = processo.name()
+                memoria = processo.memory_info()
+                if not nome or memoria is None or memoria.rss <= 0:
+                    continue
+
+                cpu_pct = processo.cpu_percent(interval=None) / nucleos_logicos
+                status = mapear_status(processo.status())
+
+                bytes_disco_atual = ler_bytes_disco_processo(processo)
+                if bytes_disco_inicial is not None and bytes_disco_atual is not None:
+                    delta_disco = max(bytes_disco_atual - bytes_disco_inicial, 0)
+                    taxa_disco_bytes_s = delta_disco / duracao
+                else:
+                    taxa_disco_bytes_s = 0.0
+
+                rede_mbps = 0.0
+
+                chave = nome[:TAMANHO_MAX_NOME]
+                grupo = grupos[chave]
+                grupo[0] += 1
+                if status == "Ativo":
+                    grupo[1] = "Ativo"
+                grupo[2] += cpu_pct
+                grupo[3] += memoria.rss
+                grupo[4] += taxa_disco_bytes_s
+                grupo[5] += rede_mbps
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+    aplicativos = [
+        (
+            nome,
+            dados[0],                                         
+            dados[1],                                         
+            round(min(dados[2], 100.0), 2),                  
+            round(dados[3] / BYTES_POR_MB, 2),              
+            round(dados[4] / BYTES_POR_MB, 2),               
+            round(dados[5], 2),                              
+        )
+        for nome, dados in grupos.items()
     ]
-    return sorted(processos, key=lambda processo: processo[2], reverse=True)
+
+    return sorted(aplicativos, key=lambda item: item[4], reverse=True)
 
 
-def salvar_processos(conexao, cursor, configuracao_ram_id, uso_ram, processos):
+def buscar_captura_recente(cursor, configuracao_ram_id):
     cursor.execute(
-        "INSERT INTO captura (valor, fk_configuracao_maquina) VALUES (%s, %s)",
-        (uso_ram, configuracao_ram_id),
+        """
+        SELECT id
+        FROM captura
+        WHERE fk_configuracao_maquina = %s
+            AND dtHr_captura >= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL %s SECOND)
+        ORDER BY dtHr_captura DESC, id DESC
+        LIMIT 1
+        """,
+        (configuracao_ram_id, JANELA_CAPTURA_RECENTE_S),
     )
-    captura_id = cursor.lastrowid
+    linha = cursor.fetchone()
+    return linha[0] if linha else None
+
+
+def salvar_aplicativos(conexao, cursor, configuracao_ram_id, uso_ram_total, aplicativos):
+    captura_id = buscar_captura_recente(cursor, configuracao_ram_id)
+    captura_criada = captura_id is None
+
+    if captura_criada:
+        cursor.execute(
+            "INSERT INTO captura (valor, fk_configuracao_maquina) VALUES (%s, %s)",
+            (uso_ram_total, configuracao_ram_id),
+        )
+        captura_id = cursor.lastrowid
 
     cursor.executemany(
         """
-        INSERT INTO captura_processo (fk_captura, nome, qtd_instancias, memoria_mb)
-        VALUES (%s, %s, %s, %s)
+        INSERT INTO captura_aplicativo (
+            fk_captura,
+            nome,
+            qtd_instancias,
+            status,
+            uso_cpu,
+            memoria_mb,
+            disco_mb_s,
+            rede_mbps
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
         """,
-        [(captura_id, nome, quantidade, memoria_mb) for nome, quantidade, memoria_mb in processos],
+        [
+            (captura_id, nome, qtd, status, cpu, mem_mb, disco, rede)
+            for nome, qtd, status, cpu, mem_mb, disco, rede in aplicativos
+        ],
     )
     conexao.commit()
-    return captura_id
+    return captura_id, captura_criada
 
 
 def executar_coleta(maquina_id):
-    processos = coletar_processos()
-    uso_ram = psutil.virtual_memory().percent
+    memoria_host = psutil.virtual_memory()
+    uso_ram_total = round(memoria_host.percent, 2)
+    ram_total_mb = memoria_host.total / BYTES_POR_MB
 
-    total_processos = sum(quantidade for _, quantidade, _ in processos)
+    aplicativos = coletar_aplicativos()
+    total_processos = sum(item[1] for item in aplicativos)
+
     print(
-        f"[bold cyan]{total_processos} processo(s) em {len(processos)} aplicativo(s) "
-        f"| RAM: {uso_ram:.2f}%[/bold cyan]"
+        f"[bold cyan]{total_processos} processo(s) em {len(aplicativos)} aplicativo(s) "
+        f"| RAM Total: {uso_ram_total:.2f}%[/bold cyan]"
     )
-    for nome, quantidade, memoria_mb in processos[:QUANTIDADE_EXIBIDA]:
-        print(f"  {escape(nome)} ({quantidade}): [green]{memoria_mb:.1f} MB[/green]")
+
+    for nome, qtd, status, cpu, mem_mb, disco, rede in aplicativos[:QUANTIDADE_EXIBIDA]:
+        print(
+            f"  {escape(nome)} ({qtd}) [{status}]: "
+            f"CPU [yellow]{cpu:.1f}%[/yellow] | "
+            f"RAM [green]{mem_mb:.1f} MB[/green] | "
+            f"Disco {disco:.2f} MB/s | Rede {rede:.2f} Mbps"
+        )
+
+    ram_top3_mb = sum(item[4] for item in aplicativos[:3])
+    pct_ram_top3 = (ram_top3_mb / ram_total_mb * 100) if ram_total_mb > 0 else 0.0
+    if uso_ram_total >= LIMIAR_ALERTA_RAM or pct_ram_top3 >= LIMIAR_ALERTA_RAM:
+        print(
+            f"[bold red]ALERTA: Uso de RAM em {uso_ram_total:.1f}% "
+            f"(Top 3 processos consomem {pct_ram_top3:.1f}% da RAM total).[/bold red]"
+        )
 
     conexao = conectar_banco()
     try:
@@ -128,11 +251,17 @@ def executar_coleta(maquina_id):
         configuracao_ram_id = buscar_configuracao_ram(cursor, maquina_id)
 
         if configuracao_ram_id is None:
-            print(f"[yellow]{CODIGO_RAM} não está ativa para a máquina {maquina_id}; coleta ignorada.[/yellow]\n")
+            print(
+                f"[yellow]{CODIGO_RAM} não está ativa para a máquina {maquina_id}; "
+                "coleta ignorada.[/yellow]\n"
+            )
             return
 
-        captura_id = salvar_processos(conexao, cursor, configuracao_ram_id, uso_ram, processos)
-        print(f"[blue]Captura {captura_id} salva com {len(processos)} aplicativo(s).[/blue]\n")
+        captura_id, captura_criada = salvar_aplicativos(
+            conexao, cursor, configuracao_ram_id, uso_ram_total, aplicativos
+        )
+        origem = "criada" if captura_criada else "reaproveitada"
+        print(f"[blue]{len(aplicativos)} aplicativo(s) salvos na captura {captura_id} ({origem}).[/blue]\n")
     finally:
         conexao.close()
 
@@ -142,18 +271,18 @@ def main():
     intervalo = inteiro_positivo_do_ambiente("INTERVALO_COLETA", INTERVALO_PADRAO)
     preparar_leitura_do_host()
 
-    print(f"[bold cyan]Máquina {maquina_id} | Coleta de processos a cada {intervalo}s[/bold cyan]")
+    print(f"[bold cyan]Máquina {maquina_id} | Coleta de aplicativos a cada {intervalo}s[/bold cyan]")
 
     try:
         while True:
             try:
                 executar_coleta(maquina_id)
             except mysql.connector.Error as erro:
-                print(f"[bold red]Erro ao salvar processos: {escape(str(erro))}[/bold red]\n")
+                print(f"[bold red]Erro ao salvar aplicativos: {escape(str(erro))}[/bold red]\n")
 
             time.sleep(intervalo)
     except KeyboardInterrupt:
-        print("\n[yellow]Coletor de processos encerrado.[/yellow]")
+        print("\n[yellow]Coletor de aplicativos encerrado.[/yellow]")
 
 
 if __name__ == "__main__":
