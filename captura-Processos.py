@@ -67,40 +67,22 @@ def preparar_leitura_do_host():
         print(f"[cyan]Processos e recursos serão lidos de {proc_do_host}.[/cyan]")
 
 
-def buscar_dados_alerta(cursor, maquina_id):
-    nome_empresa = "Não identificada"
-    nome_maquina = f"Máquina {maquina_id}"
-
+def buscar_nome_maquina(cursor, maquina_id):
     try:
         cursor.execute(
-            "SELECT nome, fk_empresa FROM maquina WHERE id = %s",
+            "SELECT nome FROM maquina WHERE id = %s",
             (maquina_id,),
         )
-        linha_maquina = cursor.fetchone()
-        if linha_maquina:
-            if linha_maquina[0]:
-                nome_maquina = linha_maquina[0]
-            fk_empresa = linha_maquina[1]
-            if fk_empresa:
-                for coluna in ("nome_fantasia", "razao_social", "nome"):
-                    try:
-                        cursor.execute(
-                            f"SELECT {coluna} FROM empresa WHERE id = %s",
-                            (fk_empresa,),
-                        )
-                        linha_empresa = cursor.fetchone()
-                        if linha_empresa and linha_empresa[0]:
-                            nome_empresa = linha_empresa[0]
-                            break
-                    except mysql.connector.Error:
-                        continue
+        linha = cursor.fetchone()
+        if linha and linha[0]:
+            return linha[0]
     except mysql.connector.Error:
         pass
 
-    return nome_empresa, nome_maquina
+    return f"Máquina {maquina_id}"
 
 
-def enviar_alerta_slack(nome_empresa, nome_maquina, uso_ram_total, top_aplicativos):
+def enviar_alerta_slack(nome_maquina, uso_ram_total, top_aplicativos):
     webhook_url = os.getenv("SLACK_WEBHOOK_URL", "").strip()
 
     if not webhook_url:
@@ -110,13 +92,13 @@ def enviar_alerta_slack(nome_empresa, nome_maquina, uso_ram_total, top_aplicativ
     data_hora = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
 
     linhas_top = "\n".join(
-        f"• {nome} ({qtd}x): {mem_mb:.2f} MB | CPU {cpu:.2f} %"
-        for nome, qtd, _status, cpu, mem_mb, _disco, _rede in top_aplicativos[:3]
+        f"• {nome} ({qtd}x): {mem_mb:.2f} MB"
+        for nome, qtd, _status, _cpu, mem_mb, _disco, _rede in top_aplicativos[:3]
     )
 
     texto = (
         f":red_circle: *Alerta Crítico - MonFire*\n"
-        f"*Empresa:* {nome_empresa}\n"
+        f"*Empresa:* São Paulo Tech School\n"
         f"*Máquina:* {nome_maquina}\n"
         f"*Componente:* Memória RAM ({CODIGO_RAM})\n"
         f"*Valor capturado:* {uso_ram_total:.2f} %\n"
@@ -346,8 +328,8 @@ def executar_coleta(maquina_id):
         if risco_alto:
             agora = time.monotonic()
             if (agora - ultimo_alerta_slack) >= COOLDOWN_ALERTA_SLACK_S:
-                nome_empresa, nome_maquina = buscar_dados_alerta(cursor, maquina_id)
-                if enviar_alerta_slack(nome_empresa, nome_maquina, uso_ram_total, aplicativos):
+                nome_maquina = buscar_nome_maquina(cursor, maquina_id)
+                if enviar_alerta_slack(nome_maquina, uso_ram_total, aplicativos):
                     ultimo_alerta_slack = agora
 
         configuracao_ram_id = buscar_configuracao_ram(cursor, maquina_id)
