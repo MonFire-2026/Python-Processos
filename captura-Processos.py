@@ -4,6 +4,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import defaultdict
+from datetime import datetime
 
 import mysql.connector
 import psutil
@@ -66,42 +67,62 @@ def preparar_leitura_do_host():
         print(f"[cyan]Processos e recursos serão lidos de {proc_do_host}.[/cyan]")
 
 
-def buscar_identificacao_maquina(cursor, maquina_id):
+def buscar_dados_alerta(cursor, maquina_id):
+    nome_empresa = "Não identificada"
+    nome_maquina = f"Máquina {maquina_id}"
+
     try:
         cursor.execute(
-            "SELECT nome, hostname FROM maquina WHERE id = %s",
+            "SELECT nome, fk_empresa FROM maquina WHERE id = %s",
             (maquina_id,),
         )
-        linha = cursor.fetchone()
-        if linha:
-            nome, hostname = linha
-            if nome and hostname:
-                return f"{nome} ({hostname})"
-            return nome or hostname or f"Máquina ID {maquina_id}"
+        linha_maquina = cursor.fetchone()
+        if linha_maquina:
+            if linha_maquina[0]:
+                nome_maquina = linha_maquina[0]
+            fk_empresa = linha_maquina[1]
+            if fk_empresa:
+                for coluna in ("nome_fantasia", "razao_social", "nome"):
+                    try:
+                        cursor.execute(
+                            f"SELECT {coluna} FROM empresa WHERE id = %s",
+                            (fk_empresa,),
+                        )
+                        linha_empresa = cursor.fetchone()
+                        if linha_empresa and linha_empresa[0]:
+                            nome_empresa = linha_empresa[0]
+                            break
+                    except mysql.connector.Error:
+                        continue
     except mysql.connector.Error:
         pass
 
-    return f"Máquina ID {maquina_id}"
+    return nome_empresa, nome_maquina
 
 
-def enviar_alerta_slack(identificacao_maquina, maquina_id, uso_ram_total, pct_ram_top3, top_aplicativos):
+def enviar_alerta_slack(nome_empresa, nome_maquina, uso_ram_total, top_aplicativos):
     webhook_url = os.getenv("SLACK_WEBHOOK_URL", "").strip()
 
     if not webhook_url:
         print("[yellow]SLACK_WEBHOOK_URL não configurado; alerta no Slack ignorado.[/yellow]")
         return False
 
+    data_hora = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+
     linhas_top = "\n".join(
-        f"• *{nome}* ({qtd}x): `{mem_mb:.1f} MB` | CPU `{cpu:.1f}%`"
+        f"• {nome} ({qtd}x): {mem_mb:.2f} MB | CPU {cpu:.2f} %"
         for nome, qtd, _status, cpu, mem_mb, _disco, _rede in top_aplicativos[:3]
     )
 
     texto = (
-        f":rotating_light: *ALERTA DE RISCO ALTO — MonFire*\n"
-        f"*Servidor:* {identificacao_maquina} (ID `{maquina_id}`)\n"
-        f"*Uso Total de RAM:* `{uso_ram_total:.1f}%` (Limiar: `{LIMIAR_ALERTA_RAM:.0f}%`)\n"
-        f"*Impacto Top 3 Processos:* `{pct_ram_top3:.1f}%` da RAM total\n\n"
-        f"*Principais consumidores no momento:*\n{linhas_top}"
+        f":red_circle: *Alerta Crítico - MonFire*\n"
+        f"*Empresa:* {nome_empresa}\n"
+        f"*Máquina:* {nome_maquina}\n"
+        f"*Componente:* Memória RAM ({CODIGO_RAM})\n"
+        f"*Valor capturado:* {uso_ram_total:.2f} %\n"
+        f"*Limite atingido:* {LIMIAR_ALERTA_RAM:.2f} %\n"
+        f"*Data e hora:* {data_hora}\n\n"
+        f"*Principais consumidores de RAM:*\n{linhas_top}"
     )
 
     payload = json.dumps({"text": texto}).encode("utf-8")
@@ -325,8 +346,8 @@ def executar_coleta(maquina_id):
         if risco_alto:
             agora = time.monotonic()
             if (agora - ultimo_alerta_slack) >= COOLDOWN_ALERTA_SLACK_S:
-                identificacao = buscar_identificacao_maquina(cursor, maquina_id)
-                if enviar_alerta_slack(identificacao, maquina_id, uso_ram_total, pct_ram_top3, aplicativos):
+                nome_empresa, nome_maquina = buscar_dados_alerta(cursor, maquina_id)
+                if enviar_alerta_slack(nome_empresa, nome_maquina, uso_ram_total, aplicativos):
                     ultimo_alerta_slack = agora
 
         configuracao_ram_id = buscar_configuracao_ram(cursor, maquina_id)
