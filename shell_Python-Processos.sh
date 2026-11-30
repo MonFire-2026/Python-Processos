@@ -14,7 +14,7 @@ DB_PORT=3306
 DB_NAME="MonFire"
 DB_USER="adm_monfire"
 DB_PASS="Monfire@2026"
-INTERVALO_COLETA=120
+INTERVALO_COLETA=10
 
 echo "== 1. Instalando Docker e Git (se necessário) =="
 if ! command -v docker &> /dev/null || ! command -v git &> /dev/null; then
