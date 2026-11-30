@@ -1,5 +1,8 @@
+import json
 import os
 import time
+import urllib.error
+import urllib.request
 from collections import defaultdict
 
 import mysql.connector
@@ -16,6 +19,7 @@ BYTES_POR_MB = 1024 * 1024
 TAMANHO_MAX_NOME = 100
 QUANTIDADE_EXIBIDA = 5
 LIMIAR_ALERTA_RAM = 60.0
+COOLDOWN_ALERTA_SLACK_S = 300
 
 STATUS_ATIVOS = {
     psutil.STATUS_RUNNING,
@@ -23,6 +27,8 @@ STATUS_ATIVOS = {
     psutil.STATUS_DISK_SLEEP,
     psutil.STATUS_IDLE,
 }
+
+ultimo_alerta_slack = 0.0
 
 
 def inteiro_positivo_do_ambiente(nome, padrao=None):
@@ -58,6 +64,69 @@ def preparar_leitura_do_host():
     if os.path.isdir(proc_do_host):
         psutil.PROCFS_PATH = proc_do_host
         print(f"[cyan]Processos e recursos serão lidos de {proc_do_host}.[/cyan]")
+
+
+def buscar_identificacao_maquina(cursor, maquina_id):
+    try:
+        cursor.execute(
+            "SELECT nome, hostname FROM maquina WHERE id = %s",
+            (maquina_id,),
+        )
+        linha = cursor.fetchone()
+        if linha:
+            nome, hostname = linha
+            if nome and hostname:
+                return f"{nome} ({hostname})"
+            return nome or hostname or f"Máquina ID {maquina_id}"
+    except mysql.connector.Error:
+        pass
+
+    return f"Máquina ID {maquina_id}"
+
+
+def enviar_alerta_slack(identificacao_maquina, maquina_id, uso_ram_total, pct_ram_top3, top_aplicativos):
+    token = os.getenv("SLACK_BOT_TOKEN", "").strip()
+    canal = os.getenv("SLACK_CHANNEL_ID", "").strip()
+
+    if not token or not canal:
+        print("[yellow]SLACK_BOT_TOKEN ou SLACK_CHANNEL_ID não configurados; alerta no Slack ignorado.[/yellow]")
+        return False
+
+    linhas_top = "\n".join(
+        f"• *{nome}* ({qtd}x): `{mem_mb:.1f} MB` | CPU `{cpu:.1f}%`"
+        for nome, qtd, _status, cpu, mem_mb, _disco, _rede in top_aplicativos[:3]
+    )
+
+    texto = (
+        f":rotating_light: *ALERTA DE RISCO ALTO — MonFire*\n"
+        f"*Servidor:* {identificacao_maquina} (ID `{maquina_id}`)\n"
+        f"*Uso Total de RAM:* `{uso_ram_total:.1f}%` (Limiar: `{LIMIAR_ALERTA_RAM:.0f}%`)\n"
+        f"*Impacto Top 3 Processos:* `{pct_ram_top3:.1f}%` da RAM total\n\n"
+        f"*Principais consumidores no momento:*\n{linhas_top}"
+    )
+
+    payload = json.dumps({"channel": canal, "text": texto}).encode("utf-8")
+    requisicao = urllib.request.Request(
+        "https://slack.com/api/chat.postMessage",
+        data=payload,
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "Authorization": f"Bearer {token}",
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(requisicao, timeout=10) as resposta:
+            corpo = json.loads(resposta.read().decode("utf-8"))
+            if corpo.get("ok"):
+                print("[bold green]Alerta de Risco Alto enviado ao Slack com sucesso.[/bold green]")
+                return True
+            print(f"[bold red]Slack recusou o alerta: {escape(str(corpo.get('error')))}[/bold red]")
+            return False
+    except (urllib.error.URLError, TimeoutError) as erro:
+        print(f"[bold red]Falha de rede ao enviar alerta ao Slack: {escape(str(erro))}[/bold red]")
+        return False
 
 
 def buscar_configuracao_ram(cursor, maquina_id):
@@ -153,12 +222,12 @@ def coletar_aplicativos():
     aplicativos = [
         (
             nome,
-            dados[0],                                         
-            dados[1],                                         
-            round(min(dados[2], 100.0), 2),                  
-            round(dados[3] / BYTES_POR_MB, 2),              
-            round(dados[4] / BYTES_POR_MB, 2),               
-            round(dados[5], 2),                              
+            dados[0],
+            dados[1],
+            round(min(dados[2], 100.0), 2),
+            round(dados[3] / BYTES_POR_MB, 2),
+            round(dados[4] / BYTES_POR_MB, 2),
+            round(dados[5], 2),
         )
         for nome, dados in grupos.items()
     ]
@@ -217,6 +286,8 @@ def salvar_aplicativos(conexao, cursor, configuracao_ram_id, uso_ram_total, apli
 
 
 def executar_coleta(maquina_id):
+    global ultimo_alerta_slack
+
     memoria_host = psutil.virtual_memory()
     uso_ram_total = round(memoria_host.percent, 2)
     ram_total_mb = memoria_host.total / BYTES_POR_MB
@@ -239,7 +310,9 @@ def executar_coleta(maquina_id):
 
     ram_top3_mb = sum(item[4] for item in aplicativos[:3])
     pct_ram_top3 = (ram_top3_mb / ram_total_mb * 100) if ram_total_mb > 0 else 0.0
-    if uso_ram_total >= LIMIAR_ALERTA_RAM or pct_ram_top3 >= LIMIAR_ALERTA_RAM:
+    risco_alto = uso_ram_total >= LIMIAR_ALERTA_RAM or pct_ram_top3 >= LIMIAR_ALERTA_RAM
+
+    if risco_alto:
         print(
             f"[bold red]ALERTA: Uso de RAM em {uso_ram_total:.1f}% "
             f"(Top 3 processos consomem {pct_ram_top3:.1f}% da RAM total).[/bold red]"
@@ -248,6 +321,14 @@ def executar_coleta(maquina_id):
     conexao = conectar_banco()
     try:
         cursor = conexao.cursor(buffered=True)
+
+        if risco_alto:
+            agora = time.monotonic()
+            if (agora - ultimo_alerta_slack) >= COOLDOWN_ALERTA_SLACK_S:
+                identificacao = buscar_identificacao_maquina(cursor, maquina_id)
+                if enviar_alerta_slack(identificacao, maquina_id, uso_ram_total, pct_ram_top3, aplicativos):
+                    ultimo_alerta_slack = agora
+
         configuracao_ram_id = buscar_configuracao_ram(cursor, maquina_id)
 
         if configuracao_ram_id is None:

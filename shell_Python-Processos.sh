@@ -3,10 +3,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-IP_VM1=${1:?Uso: ./vm02_processos.sh <IP_PRIVADO_DA_VM1> [MAQUINA_ID]}
+IP_VM1=${1:?Uso: ./shell_Python-Processos.sh <IP_PRIVADO_DA_VM1> [MAQUINA_ID]}
 ID_INFORMADO=${2:-}
 
 AGENTE_ENV="/Monfire/python/agente.env"
+SLACK_ENV="/Monfire/slack.env"
 REPO_URL="https://github.com/MonFire-2026/Python-Processos.git"
 PASTA_REPO="Python-Processos"
 
@@ -14,6 +15,7 @@ DB_PORT=3306
 DB_NAME="MonFire"
 DB_USER="adm_monfire"
 DB_PASS="Monfire@2026"
+SLACK_CHANNEL_ID="C0CH423CGPR"
 INTERVALO_COLETA=10
 
 echo "== 1. Instalando Docker e Git (se necessário) =="
@@ -58,7 +60,25 @@ else
   echo "Arquivo $AGENTE_ENV criado com MAQUINA_ID=$MAQUINA_ID."
 fi
 
-echo "== 4. Construindo a imagem Docker do coletor de processos =="
+echo "== 4. Configurando alertas do Slack =="
+if sudo test -f "$SLACK_ENV" && sudo grep -q '^SLACK_BOT_TOKEN=xoxb-' "$SLACK_ENV"; then
+  echo "Reutilizando configuração existente do Slack em $SLACK_ENV."
+else
+  read -rsp "Cole o Bot User OAuth Token (xoxb-): " SLACK_BOT_TOKEN
+  echo
+
+  if [[ "$SLACK_BOT_TOKEN" != xoxb-* ]]; then
+    echo "Erro: O Bot User OAuth Token informado é inválido."
+    exit 1
+  fi
+
+  printf 'SLACK_BOT_TOKEN=%s\nSLACK_CHANNEL_ID=%s\n' \
+    "$SLACK_BOT_TOKEN" "$SLACK_CHANNEL_ID" \
+    | sudo tee "$SLACK_ENV" > /dev/null
+  sudo chmod 600 "$SLACK_ENV"
+fi
+
+echo "== 5. Construindo a imagem Docker do coletor de processos =="
 cat > "$PASTA_REPO/Dockerfile" << 'EOF'
 FROM python:3.10-slim
 WORKDIR /app
@@ -70,7 +90,7 @@ EOF
 
 sudo docker build -t monfire-python-processos:latest "./$PASTA_REPO"
 
-echo "== 5. Iniciando o container ctr-python-processos =="
+echo "== 6. Iniciando o container ctr-python-processos =="
 sudo docker rm -f ctr-python-processos 2>/dev/null || true
 
 sudo docker run -d \
@@ -80,6 +100,7 @@ sudo docker run -d \
   -v /:/host:ro \
   -v /proc:/host/proc:ro \
   --env-file "$AGENTE_ENV" \
+  --env-file "$SLACK_ENV" \
   -e "DB_HOST=$IP_VM1" \
   -e "DB_PORT=$DB_PORT" \
   -e "DB_NAME=$DB_NAME" \
