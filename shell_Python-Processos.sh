@@ -15,7 +15,6 @@ DB_PORT=3306
 DB_NAME="MonFire"
 DB_USER="adm_monfire"
 DB_PASS="Monfire@2026"
-SLACK_CHANNEL_ID="C0CH423CGPR"
 INTERVALO_COLETA=10
 
 echo "== 1. Instalando Docker e Git (se necessário) =="
@@ -61,19 +60,18 @@ else
 fi
 
 echo "== 4. Configurando alertas do Slack =="
-if sudo test -f "$SLACK_ENV" && sudo grep -q '^SLACK_BOT_TOKEN=xoxb-' "$SLACK_ENV"; then
+if sudo test -f "$SLACK_ENV" && sudo grep -q '^SLACK_WEBHOOK_URL=https://hooks\.slack\.com/' "$SLACK_ENV"; then
   echo "Reutilizando configuração existente do Slack em $SLACK_ENV."
 else
-  read -rsp "Cole o Bot User OAuth Token (xoxb-): " SLACK_BOT_TOKEN
+  read -rsp "Cole a URL do Incoming Webhook do Slack (https://hooks.slack.com/...): " SLACK_WEBHOOK_URL
   echo
 
-  if [[ "$SLACK_BOT_TOKEN" != xoxb-* ]]; then
-    echo "Erro: O Bot User OAuth Token informado é inválido."
+  if [[ "$SLACK_WEBHOOK_URL" != https://hooks.slack.com/* ]]; then
+    echo "Erro: A URL do Webhook informada é inválida."
     exit 1
   fi
 
-  printf 'SLACK_BOT_TOKEN=%s\nSLACK_CHANNEL_ID=%s\n' \
-    "$SLACK_BOT_TOKEN" "$SLACK_CHANNEL_ID" \
+  printf 'SLACK_WEBHOOK_URL=%s\n' "$SLACK_WEBHOOK_URL" \
     | sudo tee "$SLACK_ENV" > /dev/null
   sudo chmod 600 "$SLACK_ENV"
 fi

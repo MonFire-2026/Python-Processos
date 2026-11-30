@@ -85,11 +85,10 @@ def buscar_identificacao_maquina(cursor, maquina_id):
 
 
 def enviar_alerta_slack(identificacao_maquina, maquina_id, uso_ram_total, pct_ram_top3, top_aplicativos):
-    token = os.getenv("SLACK_BOT_TOKEN", "").strip()
-    canal = os.getenv("SLACK_CHANNEL_ID", "").strip()
+    webhook_url = os.getenv("SLACK_WEBHOOK_URL", "").strip()
 
-    if not token or not canal:
-        print("[yellow]SLACK_BOT_TOKEN ou SLACK_CHANNEL_ID não configurados; alerta no Slack ignorado.[/yellow]")
+    if not webhook_url:
+        print("[yellow]SLACK_WEBHOOK_URL não configurado; alerta no Slack ignorado.[/yellow]")
         return False
 
     linhas_top = "\n".join(
@@ -105,25 +104,26 @@ def enviar_alerta_slack(identificacao_maquina, maquina_id, uso_ram_total, pct_ra
         f"*Principais consumidores no momento:*\n{linhas_top}"
     )
 
-    payload = json.dumps({"channel": canal, "text": texto}).encode("utf-8")
+    payload = json.dumps({"text": texto}).encode("utf-8")
     requisicao = urllib.request.Request(
-        "https://slack.com/api/chat.postMessage",
+        webhook_url,
         data=payload,
-        headers={
-            "Content-Type": "application/json; charset=utf-8",
-            "Authorization": f"Bearer {token}",
-        },
+        headers={"Content-Type": "application/json; charset=utf-8"},
         method="POST",
     )
 
     try:
         with urllib.request.urlopen(requisicao, timeout=10) as resposta:
-            corpo = json.loads(resposta.read().decode("utf-8"))
-            if corpo.get("ok"):
+            corpo = resposta.read().decode("utf-8").strip()
+            if resposta.status == 200 and corpo == "ok":
                 print("[bold green]Alerta de Risco Alto enviado ao Slack com sucesso.[/bold green]")
                 return True
-            print(f"[bold red]Slack recusou o alerta: {escape(str(corpo.get('error')))}[/bold red]")
+            print(f"[bold red]Slack recusou o alerta: {escape(corpo)}[/bold red]")
             return False
+    except urllib.error.HTTPError as erro:
+        detalhe = erro.read().decode("utf-8", errors="replace").strip()
+        print(f"[bold red]Slack recusou o alerta (HTTP {erro.code}): {escape(detalhe)}[/bold red]")
+        return False
     except (urllib.error.URLError, TimeoutError) as erro:
         print(f"[bold red]Falha de rede ao enviar alerta ao Slack: {escape(str(erro))}[/bold red]")
         return False
