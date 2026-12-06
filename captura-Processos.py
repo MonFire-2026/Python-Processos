@@ -14,7 +14,6 @@ from rich.markup import escape
 
 CODIGO_RAM = "RAM_USO"
 INTERVALO_PADRAO = 10
-JANELA_AMOSTRAGEM_S = 1.0
 JANELA_CAPTURA_RECENTE_S = 60
 BYTES_POR_MB = 1024 * 1024
 TAMANHO_MAX_NOME = 100
@@ -93,7 +92,7 @@ def enviar_alerta_slack(nome_maquina, uso_ram_total, top_aplicativos):
 
     linhas_top = "\n".join(
         f"• {nome} ({qtd}x): {mem_mb:.2f} MB"
-        for nome, qtd, _status, _cpu, mem_mb, _disco, _rede in top_aplicativos[:3]
+        for nome, qtd, _status, mem_mb in top_aplicativos[:3]
     )
 
     texto = (
@@ -150,14 +149,6 @@ def buscar_configuracao_ram(cursor, maquina_id):
     return linha[0] if linha else None
 
 
-def ler_bytes_disco_processo(processo):
-    try:
-        io = processo.io_counters()
-        return io.read_bytes + io.write_bytes
-    except (psutil.NoSuchProcess, psutil.AccessDenied, AttributeError):
-        return None
-
-
 def mapear_status(status_psutil):
     if status_psutil in STATUS_ATIVOS:
         return "Ativo"
@@ -166,59 +157,26 @@ def mapear_status(status_psutil):
 
 def coletar_aplicativos():
     """
-    Coleta métricas de CPU (%), Memória (MB), Disco (MB/s), Rede (Mbps) e Status
-    em duas passagens para calcular taxas instantâneas e agrupar por aplicativo.
+    Coleta o consumo de Memória RAM (MB) e o status dos processos em execução,
+    agrupando por nome do aplicativo e ordenando do maior para o menor consumo.
     """
-    nucleos_logicos = psutil.cpu_count(logical=True) or 1
-    snapshot_inicial = {}
+    grupos = defaultdict(lambda: [0, "Suspenso", 0])
 
-    for processo in psutil.process_iter(["pid", "name"]):
+    for processo in psutil.process_iter(["name", "memory_info", "status"]):
         try:
             nome = processo.info.get("name")
-            if not nome:
+            memoria = processo.info.get("memory_info")
+            if not nome or memoria is None or memoria.rss <= 0:
                 continue
 
-            processo.cpu_percent(interval=None)
-            bytes_disco = ler_bytes_disco_processo(processo)
-            snapshot_inicial[processo.pid] = (processo, bytes_disco)
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
+            status = mapear_status(processo.info.get("status"))
+            chave = nome[:TAMANHO_MAX_NOME]
 
-    inicio = time.monotonic()
-    time.sleep(JANELA_AMOSTRAGEM_S)
-    duracao = max(time.monotonic() - inicio, 0.1)
-
-    grupos = defaultdict(lambda: [0, "Suspenso", 0.0, 0, 0.0, 0.0])
-
-    for pid, (processo, bytes_disco_inicial) in snapshot_inicial.items():
-        try:
-            with processo.oneshot():
-                nome = processo.name()
-                memoria = processo.memory_info()
-                if not nome or memoria is None or memoria.rss <= 0:
-                    continue
-
-                cpu_pct = processo.cpu_percent(interval=None) / nucleos_logicos
-                status = mapear_status(processo.status())
-
-                bytes_disco_atual = ler_bytes_disco_processo(processo)
-                if bytes_disco_inicial is not None and bytes_disco_atual is not None:
-                    delta_disco = max(bytes_disco_atual - bytes_disco_inicial, 0)
-                    taxa_disco_bytes_s = delta_disco / duracao
-                else:
-                    taxa_disco_bytes_s = 0.0
-
-                rede_mbps = 0.0
-
-                chave = nome[:TAMANHO_MAX_NOME]
-                grupo = grupos[chave]
-                grupo[0] += 1
-                if status == "Ativo":
-                    grupo[1] = "Ativo"
-                grupo[2] += cpu_pct
-                grupo[3] += memoria.rss
-                grupo[4] += taxa_disco_bytes_s
-                grupo[5] += rede_mbps
+            grupo = grupos[chave]
+            grupo[0] += 1
+            if status == "Ativo":
+                grupo[1] = "Ativo"
+            grupo[2] += memoria.rss
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
 
@@ -227,15 +185,12 @@ def coletar_aplicativos():
             nome,
             dados[0],
             dados[1],
-            round(min(dados[2], 100.0), 2),
-            round(dados[3] / BYTES_POR_MB, 2),
-            round(dados[4] / BYTES_POR_MB, 2),
-            round(dados[5], 2),
+            round(dados[2] / BYTES_POR_MB, 2),
         )
         for nome, dados in grupos.items()
     ]
 
-    return sorted(aplicativos, key=lambda item: item[4], reverse=True)
+    return sorted(aplicativos, key=lambda item: item[3], reverse=True)
 
 
 def buscar_captura_recente(cursor, configuracao_ram_id):
@@ -272,16 +227,13 @@ def salvar_aplicativos(conexao, cursor, configuracao_ram_id, uso_ram_total, apli
             nome,
             qtd_instancias,
             status,
-            uso_cpu,
-            memoria_mb,
-            disco_mb_s,
-            rede_mbps
+            memoria_mb
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s)
         """,
         [
-            (captura_id, nome, qtd, status, cpu, mem_mb, disco, rede)
-            for nome, qtd, status, cpu, mem_mb, disco, rede in aplicativos
+            (captura_id, nome, qtd, status, mem_mb)
+            for nome, qtd, status, mem_mb in aplicativos
         ],
     )
     conexao.commit()
@@ -303,15 +255,13 @@ def executar_coleta(maquina_id):
         f"| RAM Total: {uso_ram_total:.2f}%[/bold cyan]"
     )
 
-    for nome, qtd, status, cpu, mem_mb, disco, rede in aplicativos[:QUANTIDADE_EXIBIDA]:
+    for nome, qtd, status, mem_mb in aplicativos[:QUANTIDADE_EXIBIDA]:
         print(
             f"  {escape(nome)} ({qtd}) [{status}]: "
-            f"CPU [yellow]{cpu:.1f}%[/yellow] | "
-            f"RAM [green]{mem_mb:.1f} MB[/green] | "
-            f"Disco {disco:.2f} MB/s | Rede {rede:.2f} Mbps"
+            f"RAM [green]{mem_mb:.1f} MB[/green]"
         )
 
-    ram_top3_mb = sum(item[4] for item in aplicativos[:3])
+    ram_top3_mb = sum(item[3] for item in aplicativos[:3])
     pct_ram_top3 = (ram_top3_mb / ram_total_mb * 100) if ram_total_mb > 0 else 0.0
     risco_alto = uso_ram_total >= LIMIAR_ALERTA_RAM or pct_ram_top3 >= LIMIAR_ALERTA_RAM
 
