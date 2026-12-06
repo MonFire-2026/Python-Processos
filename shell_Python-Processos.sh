@@ -226,6 +226,25 @@ try:
         """,
         (maquina_id,),
     )
+
+    cur.execute(
+        """
+        INSERT IGNORE INTO metrica_alerta (fk_configuracao_maquina, fk_nivel_alerta, limite)
+        SELECT cm.id, na.id, CASE WHEN na.estado = "Atenção" THEN 45.00 ELSE 60.00 END
+        FROM configuracao_maquina AS cm
+        INNER JOIN componente AS comp ON comp.id = cm.fk_componente
+        INNER JOIN tipo_componente AS tc ON tc.id = comp.fk_tipo_componente
+        CROSS JOIN nivel_alerta AS na
+        WHERE cm.fk_maquina = %s
+          AND tc.codigo = "RAM_USO"
+          AND na.estado IN ("Atenção", "Crítico")
+          AND NOT EXISTS (
+              SELECT 1 FROM metrica_alerta AS ma2 WHERE ma2.fk_configuracao_maquina = cm.id
+          )
+        """,
+        (maquina_id,),
+    )
+
     conn.commit()
     print(maquina_id)
 finally:

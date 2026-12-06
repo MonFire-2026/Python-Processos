@@ -18,7 +18,7 @@ JANELA_CAPTURA_RECENTE_S = 60
 BYTES_POR_MB = 1024 * 1024
 TAMANHO_MAX_NOME = 100
 QUANTIDADE_EXIBIDA = 5
-LIMIAR_ALERTA_RAM = 60.0
+LIMIAR_ALERTA_RAM_PADRAO = 60.0
 COOLDOWN_ALERTA_SLACK_S = 300
 
 STATUS_ATIVOS = {
@@ -28,7 +28,10 @@ STATUS_ATIVOS = {
     psutil.STATUS_IDLE,
 }
 
-ultimo_alerta_slack = 0.0
+ultimo_alerta_slack = {
+    "timestamp": 0.0,
+    "nivel": None,
+}
 
 
 def inteiro_positivo_do_ambiente(nome, padrao=None):
@@ -66,22 +69,36 @@ def preparar_leitura_do_host():
         print(f"[cyan]Processos e recursos serão lidos de {proc_do_host}.[/cyan]")
 
 
-def buscar_nome_maquina(cursor, maquina_id):
+def buscar_identificacao_maquina(cursor, maquina_id):
     try:
         cursor.execute(
-            "SELECT nome FROM maquina WHERE id = %s",
+            """
+            SELECT m.nome, COALESCE(NULLIF(e.unidade, ''), e.razao_social)
+            FROM maquina AS m
+            LEFT JOIN empresa AS e ON e.id = m.fk_empresa
+            WHERE m.id = %s
+            """,
             (maquina_id,),
         )
         linha = cursor.fetchone()
-        if linha and linha[0]:
-            return linha[0]
+        if linha:
+            nome_maquina = linha[0] or f"Máquina {maquina_id}"
+            nome_empresa = linha[1] or "MonFire"
+            return nome_maquina, nome_empresa
     except mysql.connector.Error:
         pass
 
-    return f"Máquina {maquina_id}"
+    return f"Máquina {maquina_id}", "MonFire"
 
 
-def enviar_alerta_slack(nome_maquina, uso_ram_total, top_aplicativos):
+def enviar_alerta_slack(
+    nome_maquina,
+    nome_empresa,
+    nivel_alerta,
+    uso_ram_total,
+    limite_atingido,
+    top_aplicativos,
+):
     webhook_url = os.getenv("SLACK_WEBHOOK_URL", "").strip()
 
     if not webhook_url:
@@ -95,13 +112,19 @@ def enviar_alerta_slack(nome_maquina, uso_ram_total, top_aplicativos):
         for nome, qtd, _status, mem_mb in top_aplicativos[:3]
     )
 
+    if nivel_alerta == "Crítico":
+        cabecalho = ":red_circle: *Alerta Crítico - MonFire*"
+    else:
+        cabecalho = ":warning: *Alerta de Atenção - MonFire*"
+
     texto = (
-        f":red_circle: *Alerta Crítico - MonFire*\n"
-        f"*Empresa:* São Paulo Tech School\n"
+        f"{cabecalho}\n"
+        f"*Empresa:* {nome_empresa}\n"
         f"*Máquina:* {nome_maquina}\n"
         f"*Componente:* Memória RAM ({CODIGO_RAM})\n"
+        f"*Nível:* {nivel_alerta}\n"
         f"*Valor capturado:* {uso_ram_total:.2f} %\n"
-        f"*Limite atingido:* {LIMIAR_ALERTA_RAM:.2f} %\n"
+        f"*Limite configurado ({nivel_alerta}):* {limite_atingido:.2f} %\n"
         f"*Data e hora:* {data_hora}\n\n"
         f"*Principais consumidores de RAM:*\n{linhas_top}"
     )
@@ -118,7 +141,9 @@ def enviar_alerta_slack(nome_maquina, uso_ram_total, top_aplicativos):
         with urllib.request.urlopen(requisicao, timeout=10) as resposta:
             corpo = resposta.read().decode("utf-8").strip()
             if resposta.status == 200 and corpo == "ok":
-                print("[bold green]Alerta de Risco Alto enviado ao Slack com sucesso.[/bold green]")
+                print(
+                    f"[bold green]Alerta de nível {nivel_alerta} enviado ao Slack com sucesso.[/bold green]"
+                )
                 return True
             print(f"[bold red]Slack recusou o alerta: {escape(corpo)}[/bold red]")
             return False
@@ -131,22 +156,36 @@ def enviar_alerta_slack(nome_maquina, uso_ram_total, top_aplicativos):
         return False
 
 
-def buscar_configuracao_ram(cursor, maquina_id):
+def buscar_configuracao_e_limites_ram(cursor, maquina_id):
     cursor.execute(
         """
-        SELECT cm.id
+        SELECT
+            cm.id,
+            MAX(CASE WHEN na.estado = 'Atenção' THEN ma.limite END) AS limite_atencao,
+            MAX(CASE WHEN na.estado = 'Crítico' THEN ma.limite END) AS limite_critico
         FROM configuracao_maquina AS cm
         INNER JOIN componente AS comp ON comp.id = cm.fk_componente
         INNER JOIN tipo_componente AS tc ON tc.id = comp.fk_tipo_componente
+        LEFT JOIN metrica_alerta AS ma ON ma.fk_configuracao_maquina = cm.id
+        LEFT JOIN nivel_alerta AS na ON na.id = ma.fk_nivel_alerta
         WHERE cm.fk_maquina = %s
             AND cm.ativa = 1
             AND comp.status_atividade = 1
             AND tc.codigo = %s
+        GROUP BY cm.id
         """,
         (maquina_id, CODIGO_RAM),
     )
     linha = cursor.fetchone()
-    return linha[0] if linha else None
+    if not linha:
+        return None, None, None
+
+    configuracao_id = linha[0]
+    limite_atencao = float(linha[1]) if linha[1] is not None else None
+    limite_critico = (
+        float(linha[2]) if linha[2] is not None else LIMIAR_ALERTA_RAM_PADRAO
+    )
+    return configuracao_id, limite_atencao, limite_critico
 
 
 def mapear_status(status_psutil):
@@ -241,8 +280,6 @@ def salvar_aplicativos(conexao, cursor, configuracao_ram_id, uso_ram_total, apli
 
 
 def executar_coleta(maquina_id):
-    global ultimo_alerta_slack
-
     memoria_host = psutil.virtual_memory()
     uso_ram_total = round(memoria_host.percent, 2)
     ram_total_mb = memoria_host.total / BYTES_POR_MB
@@ -263,26 +300,14 @@ def executar_coleta(maquina_id):
 
     ram_top3_mb = sum(item[3] for item in aplicativos[:3])
     pct_ram_top3 = (ram_top3_mb / ram_total_mb * 100) if ram_total_mb > 0 else 0.0
-    risco_alto = uso_ram_total >= LIMIAR_ALERTA_RAM or pct_ram_top3 >= LIMIAR_ALERTA_RAM
-
-    if risco_alto:
-        print(
-            f"[bold red]ALERTA: Uso de RAM em {uso_ram_total:.1f}% "
-            f"(Top 3 processos consomem {pct_ram_top3:.1f}% da RAM total).[/bold red]"
-        )
 
     conexao = conectar_banco()
     try:
         cursor = conexao.cursor(buffered=True)
 
-        if risco_alto:
-            agora = time.monotonic()
-            if (agora - ultimo_alerta_slack) >= COOLDOWN_ALERTA_SLACK_S:
-                nome_maquina = buscar_nome_maquina(cursor, maquina_id)
-                if enviar_alerta_slack(nome_maquina, uso_ram_total, aplicativos):
-                    ultimo_alerta_slack = agora
-
-        configuracao_ram_id = buscar_configuracao_ram(cursor, maquina_id)
+        configuracao_ram_id, limite_atencao, limite_critico = (
+            buscar_configuracao_e_limites_ram(cursor, maquina_id)
+        )
 
         if configuracao_ram_id is None:
             print(
@@ -291,11 +316,60 @@ def executar_coleta(maquina_id):
             )
             return
 
+        nivel_alerta = None
+        limite_atingido = None
+
+        if limite_critico is not None and (
+            uso_ram_total >= limite_critico or pct_ram_top3 >= limite_critico
+        ):
+            nivel_alerta = "Crítico"
+            limite_atingido = limite_critico
+        elif limite_atencao is not None and (
+            uso_ram_total >= limite_atencao or pct_ram_top3 >= limite_atencao
+        ):
+            nivel_alerta = "Atenção"
+            limite_atingido = limite_atencao
+
+        if nivel_alerta is not None:
+            cor_log = "bold red" if nivel_alerta == "Crítico" else "bold yellow"
+            print(
+                f"[{cor_log}]ALERTA ({nivel_alerta}): Uso de RAM em {uso_ram_total:.1f}% "
+                f"(Limite configurado: {limite_atingido:.1f}% | Top 3: {pct_ram_top3:.1f}%).[/{cor_log}]"
+            )
+
+            agora = time.monotonic()
+            expirou_cooldown = (
+                agora - ultimo_alerta_slack["timestamp"]
+            ) >= COOLDOWN_ALERTA_SLACK_S
+            escalou_para_critico = (
+                nivel_alerta == "Crítico"
+                and ultimo_alerta_slack["nivel"] != "Crítico"
+            )
+
+            if expirou_cooldown or escalou_para_critico:
+                nome_maquina, nome_empresa = buscar_identificacao_maquina(
+                    cursor, maquina_id
+                )
+                if enviar_alerta_slack(
+                    nome_maquina,
+                    nome_empresa,
+                    nivel_alerta,
+                    uso_ram_total,
+                    limite_atingido,
+                    aplicativos,
+                ):
+                    ultimo_alerta_slack["timestamp"] = agora
+                    ultimo_alerta_slack["nivel"] = nivel_alerta
+        else:
+            ultimo_alerta_slack["nivel"] = None
+
         captura_id, captura_criada = salvar_aplicativos(
             conexao, cursor, configuracao_ram_id, uso_ram_total, aplicativos
         )
         origem = "criada" if captura_criada else "reaproveitada"
-        print(f"[blue]{len(aplicativos)} aplicativo(s) salvos na captura {captura_id} ({origem}).[/blue]\n")
+        print(
+            f"[blue]{len(aplicativos)} aplicativo(s) salvos na captura {captura_id} ({origem}).[/blue]\n"
+        )
     finally:
         conexao.close()
 
@@ -305,14 +379,18 @@ def main():
     intervalo = inteiro_positivo_do_ambiente("INTERVALO_COLETA", INTERVALO_PADRAO)
     preparar_leitura_do_host()
 
-    print(f"[bold cyan]Máquina {maquina_id} | Coleta de aplicativos a cada {intervalo}s[/bold cyan]")
+    print(
+        f"[bold cyan]Máquina {maquina_id} | Coleta de aplicativos a cada {intervalo}s[/bold cyan]"
+    )
 
     try:
         while True:
             try:
                 executar_coleta(maquina_id)
             except mysql.connector.Error as erro:
-                print(f"[bold red]Erro ao salvar aplicativos: {escape(str(erro))}[/bold red]\n")
+                print(
+                    f"[bold red]Erro ao salvar aplicativos: {escape(str(erro))}[/bold red]\n"
+                )
 
             time.sleep(intervalo)
     except KeyboardInterrupt:

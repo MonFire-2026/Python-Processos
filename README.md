@@ -4,7 +4,7 @@
 
 ```bash
 cd ~/monfire
-nano shell_processos.sh
-chmod +x shell_processos.sh
-./shell_processos.sh 172.31.x.x    # troque pelo IP privado da VM 01
+nano shell_Python-Processos.sh
+chmod +x shell_Python-Processos.sh
+./shell_Python-Processos.sh 172.31.x.x    # troque pelo IP privado da VM 01
 ```
